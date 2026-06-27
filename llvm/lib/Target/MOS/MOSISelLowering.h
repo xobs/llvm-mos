@@ -94,6 +94,21 @@ public:
   MachineBasicBlock *
   EmitInstrWithCustomInserter(MachineInstr &MI,
                               MachineBasicBlock *MBB) const override;
+
+  TargetLoweringBase::AtomicExpansionKind
+  shouldExpandAtomicLoadInIR(LoadInst *LI) const override {
+    return AtomicExpansionKind::Expand;
+  }
+
+  TargetLoweringBase::AtomicExpansionKind
+  shouldExpandAtomicStoreInIR(StoreInst *SI) const override {
+    return AtomicExpansionKind::Expand;
+  }
+
+  TargetLoweringBase::AtomicExpansionKind
+  shouldExpandAtomicRMWInIR(const AtomicRMWInst *AI) const override {
+    return AtomicExpansionKind::Expand;
+  }
 };
 
 } // namespace llvm

@@ -158,7 +158,8 @@ bool MOSCombinerImpl::matchFoldGlobalOffset(
   auto ConstOffset =
       getIConstantVRegValWithLookThrough(Add.getOffsetReg(), MRI);
 
-  if (!GlobalBase || !ConstOffset)
+  if (!GlobalBase || !ConstOffset ||
+      ConstOffset->Value.getSignificantBits() > 64)
     return false;
   const MachineOperand *BaseGV = &GlobalBase->getOperand(1);
   int64_t NewOffset = BaseGV->getOffset() + ConstOffset->Value.getSExtValue();
@@ -417,7 +418,7 @@ bool MOSCombinerImpl::matchStoreToMemset(MachineInstr &MI,
 
   uint32_t SrcBytes = SrcBits >> 3;
   auto SrcValue = getIConstantVRegValWithLookThrough(Store->getValueReg(), MRI);
-  if (!SrcValue)
+  if (!SrcValue || SrcValue->Value.getActiveBits() > 64)
     return false;
 
   auto SrcUInt64 = SrcValue->Value.getZExtValue();

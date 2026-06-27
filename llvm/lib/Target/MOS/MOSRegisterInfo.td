@@ -209,4 +209,5 @@ def Fake : MOSReg<13, "Fake">;
 let isAllocatable = false in {
   def Fakei32 : MOSRegClass<[i32], 8, (add Fake)>;
   def Fakei64 : MOSRegClass<[i64], 8, (add Fake)>;
+  def Fakei128 : MOSRegClass<[i128], 8, (add Fake)>;
 }

@@ -40,6 +40,7 @@ MOSTargetLowering::MOSTargetLowering(const MOSTargetMachine &TM,
                                      const MOSSubtarget &STI)
     : TargetLowering(TM, STI) {
   addRegisterClass(MVT::i1, &MOS::Anyi1RegClass);
+  setMaxAtomicSizeInBitsSupported(0);
   addRegisterClass(MVT::i8, &MOS::Anyi8RegClass);
   addRegisterClass(MVT::i16, &MOS::Imag16RegClass);
   computeRegisterProperties(STI.getRegisterInfo());

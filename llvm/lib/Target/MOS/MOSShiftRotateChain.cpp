@@ -97,7 +97,7 @@ bool MOSShiftRotateChain::runOnMachineFunction(MachineFunction &MF) {
     Register LHS = MI->getOperand(1).getReg();
     Register RHS = MI->getOperand(2).getReg();
     auto RHSConst = getIConstantVRegValWithLookThrough(RHS, MRI);
-    if (!RHSConst)
+    if (!RHSConst || RHSConst->Value.getActiveBits() > 64)
       continue;
     unsigned RHSValue = RHSConst->Value.getZExtValue();
     Chains[LHS].push_back({R, Opcode, RHSValue});

@@ -247,6 +247,9 @@ bool MOSInstructionSelector::select(MachineInstr &MI) {
   case MOS::G_BRINDIRECT:
     return selectBrIndirect(MI);
 
+  case MOS::G_FENCE:
+    MI.eraseFromParent();
+    return true;
   case MOS::G_IMPLICIT_DEF:
   case MOS::G_LOAD_ZP_IDX:
   case MOS::G_LOAD_ABS:
@@ -814,7 +817,7 @@ struct CmpNZImm_match : public CmpNZ_match {
 
     auto RHSConst =
         getIConstantVRegValWithLookThrough(CondMI->getOperand(6).getReg(), MRI);
-    if (!RHSConst)
+    if (!RHSConst || RHSConst->Value.getActiveBits() > 64)
       return false;
 
     RHS = RHSConst->Value.getZExtValue();
@@ -1294,8 +1297,10 @@ MOSInstructionSelector::selectFrameIndexLoHi(MachineInstr &MI) {
 bool MOSInstructionSelector::selectAddr(MachineInstr &MI) {
   MachineIRBuilder Builder(MI);
   MachineOperand Op = MI.getOperand(1);
-  if (Op.isCImm())
-    Op.ChangeToImmediate(Op.getCImm()->getSExtValue());
+  if (Op.isCImm()) {
+    const APInt &Val = Op.getCImm()->getValue();
+    Op.ChangeToImmediate(Val.getSignificantBits() <= 64 ? Val.getSExtValue() : 0);
+  }
 
   MachineInstrBuilder Instr = buildLdImm(Builder, MI.getOperand(0))
                                   .add(Op);
@@ -1669,7 +1674,9 @@ bool MOSInstructionSelector::selectMergeValues(MachineInstr &MI) {
 
   auto LoConst = getIConstantVRegValWithLookThrough(Lo, MRI);
   auto HiConst = getIConstantVRegValWithLookThrough(Hi, MRI);
-  if (LoConst && HiConst) {
+  if (LoConst && HiConst &&
+      LoConst->Value.getActiveBits() <= 64 &&
+      HiConst->Value.getActiveBits() <= 64) {
     uint64_t Val =
         HiConst->Value.getZExtValue() << 8 | LoConst->Value.getZExtValue();
     auto Instr = STI.hasSPC700()

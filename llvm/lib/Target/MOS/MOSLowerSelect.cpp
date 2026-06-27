@@ -326,6 +326,50 @@ MachineFunction::reverse_iterator MOSLowerSelect::lowerSelect(GSelect &MI) {
   }
   for (const auto Select : SelectsToRemove)
     Select->eraseFromParent();
+
+  // Splitting the block may have stranded COPY-to-physreg instructions in MBB
+  // whose destination is consumed in SinkMBB (e.g. call-argument or
+  // return-value copies placed before the G_SELECT).  Collect every physical
+  // register that is used-before-defined in SinkMBB and pull the matching
+  // COPYs forward.
+  {
+    SmallSet<MCRegister, 16> NeededRegs;
+    SmallSet<MCRegister, 16> DefinedRegs;
+    for (MachineInstr &SMI : *SinkMBB) {
+      for (const MachineOperand &MO : SMI.operands()) {
+        if (!MO.isReg() || !MO.getReg().isPhysical())
+          continue;
+        MCRegister R = MO.getReg().asMCReg();
+        if (MO.isUse() && !DefinedRegs.count(R))
+          NeededRegs.insert(R);
+        if (MO.isDef())
+          DefinedRegs.insert(R);
+      }
+    }
+
+    if (!NeededRegs.empty()) {
+      auto InsertPt = SinkMBB->begin();
+      // Skip past any PHIs we just inserted.
+      while (InsertPt != SinkMBB->end() &&
+             InsertPt->getOpcode() == MOS::G_PHI)
+        ++InsertPt;
+
+      for (auto I = MBB.begin(), E = MBB.end(); I != E;) {
+        MachineInstr &MI = *I++;
+        if (!MI.isCopy())
+          continue;
+        Register Dst = MI.getOperand(0).getReg();
+        if (!Dst.isPhysical())
+          continue;
+        if (!NeededRegs.count(Dst.asMCReg()))
+          continue;
+        MI.getOperand(0).setIsDead(false);
+        MI.removeFromParent();
+        SinkMBB->insert(InsertPt, &MI);
+      }
+    }
+  }
+
   return MachineFunction::reverse_iterator(*SinkMBB);
 }
 

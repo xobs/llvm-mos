@@ -186,19 +186,23 @@ bool MOSRegisterInfo::saveScavengerRegister(MachineBasicBlock &MBB,
     errs() << "Register: " << getName(Reg) << "\n";
     report_fatal_error("Scavenger spill for register not yet implemented.");
   case MOS::A:
+  case MOS::X:
   case MOS::Y:
   case MOS::P: {
-    // RS8 is reserved to save A and Y if necessary, but pushing is still
-    // preferred.
-    Register Save = Reg == MOS::A ? MOS::RC16 : MOS::RC17;
+    // RC16/RC17/RC18 are reserved as emergency spill slots for A/X/Y.
+    // P can only be saved to the hard stack (PHP/PLP).
+    Register Save;
+    if (Reg == MOS::A) Save = MOS::RC16;
+    else if (Reg == MOS::X) Save = MOS::RC18;
+    else if (Reg == MOS::Y) Save = MOS::RC17;
+    else Save = MOS::RC16; // P uses same slot
     bool UseHardStack =
-        (Reg == MOS::A || Reg == MOS::P || STI.hasGPRStackRegs()) &&
-        pushPullBalanced(I, UseMI);
-
-    // P can only be efficiently saved to the hard stack.
-    assert(!(Reg == MOS::P && !UseHardStack) &&
-           "expected P live range to fully contain all overlapping vreg live "
-           "ranges");
+        (pushPullBalanced(I, UseMI) &&
+         (Reg == MOS::A || Reg == MOS::X || Reg == MOS::P)) &&
+        (Reg != MOS::Y) && STI.hasGPRStackRegs();
+    // P can only go to hard stack.
+    if (Reg == MOS::P && !UseHardStack)
+      UseHardStack = pushPullBalanced(I, UseMI);
 
     if (UseHardStack)
       Builder.buildInstr(MOS::PH, {}, {Reg});
@@ -223,7 +227,7 @@ bool MOSRegisterInfo::canSaveScavengerRegister(
   // Easy cases
   switch (Reg) {
   case MOS::X:
-    return false;
+    break;
   case MOS::P:
     return pushPullBalanced(I, UseMI);
   default:
@@ -233,14 +237,14 @@ bool MOSRegisterInfo::canSaveScavengerRegister(
   const MOSSubtarget &STI = I->getMF()->getSubtarget<MOSSubtarget>();
 
   bool UseHardStack =
-      (Reg == MOS::A || STI.hasGPRStackRegs()) && pushPullBalanced(I, UseMI);
+      (Reg == MOS::A || Reg == MOS::X || STI.hasGPRStackRegs()) && pushPullBalanced(I, UseMI);
   if (UseHardStack)
     return true;
 
   // Because the scavenger may run more than once, the reserved register may
   // already be in use. In such cases, it's not safe to save it, and a
   // different register must be used.
-  Register Save = Reg == MOS::A ? MOS::RC16 : MOS::RC17;
+  Register Save = Reg == MOS::A ? MOS::RC16 : Reg == MOS::X ? MOS::RC18 : MOS::RC17;
   LivePhysRegs LPR(*STI.getRegisterInfo());
   LPR.addLiveOuts(*I->getParent());
   for (MachineBasicBlock::iterator J = std::prev(I->getParent()->end()); J != I;

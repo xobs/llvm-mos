@@ -53,6 +53,7 @@
 
 using namespace llvm;
 
+
 extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeMOSTarget() {
   // Register the target.
   RegisterTargetMachine<MOSTargetMachine> X(getTheMOSTarget());
@@ -186,7 +187,16 @@ namespace {
 class MOSPassConfig : public TargetPassConfig {
 public:
   MOSPassConfig(MOSTargetMachine &TM, PassManagerBase &PM)
-      : TargetPassConfig(TM, PM) {}
+      : TargetPassConfig(TM, PM) {
+    // MachineCopyPropagation and MachineLICM assert physical registers,
+    // but MOS uses imaginary registers. The target-specific passes
+    // MOSCopyOpt and MOSInsertCopies handle this instead.
+    disablePass(&MachineCopyPropagationID);
+    // EarlyMachineLICM disable causes rustc SIGSEGV on libcore; skip.
+    disablePass(&MachineLICMID);
+    // ShrinkWrap crashes on imaginary registers like the others.
+    disablePass(&ShrinkWrapID);
+  }
 
   MOSTargetMachine &getMOSTargetMachine() const {
     return getTM<MOSTargetMachine>();
@@ -227,6 +237,7 @@ TargetPassConfig *MOSTargetMachine::createPassConfig(PassManagerBase &PM) {
 }
 
 void MOSPassConfig::addIRPasses() {
+  addPass(createAtomicExpandLegacyPass());
   if (getOptLevel() != CodeGenOptLevel::None)
     addPass(createMOSNonReentrantPass());
   TargetPassConfig::addIRPasses();

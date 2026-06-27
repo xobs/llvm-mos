@@ -65,6 +65,7 @@ MOSLegalizerInfo::MOSLegalizerInfo(const MOSSubtarget &STI) {
   LLT S16 = LLT::scalar(16);
   LLT S32 = LLT::scalar(32);
   LLT S64 = LLT::scalar(64);
+  LLT S128 = LLT::scalar(128);
   LLT P = LLT::pointer(0, 16);
   LLT PZ = LLT::pointer(1, 8);
 
@@ -81,6 +82,9 @@ MOSLegalizerInfo::MOSLegalizerInfo(const MOSSubtarget &STI) {
       .widenScalarToNextMultipleOf(0, 8)
       .maxScalar(0, S8)
       .unsupported();
+
+  // Fences are no-ops on a single-threaded in-order 6502.
+  getActionDefinitionsBuilder(G_FENCE).alwaysLegal();
 
   getActionDefinitionsBuilder({G_GLOBAL_VALUE, G_FRAME_INDEX, G_BLOCK_ADDR})
       .legalFor({P, PZ})
@@ -170,7 +174,7 @@ MOSLegalizerInfo::MOSLegalizerInfo(const MOSSubtarget &STI) {
       .unsupported();
 
   getActionDefinitionsBuilder({G_SDIV, G_SREM, G_UDIV, G_UREM})
-      .clampScalar(0, S8, S64)
+      .clampScalar(0, S8, S128)
       .widenScalarToNextPow2(0)
       .libcall();
 
@@ -199,6 +203,9 @@ MOSLegalizerInfo::MOSLegalizerInfo(const MOSSubtarget &STI) {
       .widenScalarToNextMultipleOf(1, 8)
       .custom();
 
+  // G_UCMP and G_SCMP: lower to ICMP + SUB
+  getActionDefinitionsBuilder({G_UCMP, G_SCMP}).lower();
+
   getActionDefinitionsBuilder(G_SELECT)
       .customFor({P, PZ})
       .legalFor({S1, S8})
@@ -225,6 +232,13 @@ MOSLegalizerInfo::MOSLegalizerInfo(const MOSSubtarget &STI) {
       .widenScalarToNextMultipleOf(0, 8)
       .maxScalar(0, S8)
       .unsupported();
+
+  // Floating-point operations
+  getActionDefinitionsBuilder({G_FNEG, G_FPOWI}).lower();
+
+  // Saturating variants: no standard libcall name, expand to basic conversion +
+  // bounds check
+  getActionDefinitionsBuilder({G_FPTOSI_SAT, G_FPTOUI_SAT}).lower();
   getActionDefinitionsBuilder({G_SMULO, G_UMULO}).lower();
   getActionDefinitionsBuilder({G_UADDE, G_SADDE})
       .legalFor({S8})
@@ -311,11 +325,15 @@ MOSLegalizerInfo::MOSLegalizerInfo(const MOSSubtarget &STI) {
 
   getActionDefinitionsBuilder({G_FPTOSI, G_FPTOUI})
       .libcallForCartesianProduct({S32, S64}, {S32, S64})
-      .minScalar(0, S32);
+      .minScalar(0, S32)
+      .minScalar(1, S32)
+      .lower();
 
+  // Float <-> integer conversions: widen int operands to at least 32 bits
   getActionDefinitionsBuilder({G_SITOFP, G_UITOFP})
-      .libcallForCartesianProduct({S32, S64}, {S32, S64})
-      .minScalar(1, S32);
+      .minScalar(0, S32)
+      .minScalar(1, S32)
+      .libcall();
 
   // Memory Operations
 
@@ -668,7 +686,8 @@ bool MOSLegalizerInfo::legalizeAddSub(LegalizerHelper &Helper,
 
   auto RHSConst =
       getIConstantVRegValWithLookThrough(MI.getOperand(2).getReg(), MRI);
-  if (!RHSConst || std::abs(RHSConst->Value.getSExtValue()) != 1)
+  if (!RHSConst || RHSConst->Value.getSignificantBits() > 64 ||
+      std::abs(RHSConst->Value.getSExtValue()) != 1)
     return Helper.narrowScalarAddSub(MI, 0, S8) !=
            LegalizerHelper::UnableToLegalize;
 
@@ -832,7 +851,7 @@ bool MOSLegalizerInfo::legalizeShiftRotate(
 
   // Presently, only left shifts by one bit are supported.
   auto ConstantAmt = getIConstantVRegValWithLookThrough(AmtReg, MRI);
-  if (!ConstantAmt) {
+  if (!ConstantAmt || ConstantAmt->Value.getActiveBits() > 64) {
     if (!isPowerOf2_32(Ty.getSizeInBits())) {
       return IsRotate
                  ? Helper.lowerRotate(MI)
@@ -2006,7 +2025,7 @@ static std::optional<uint64_t>
 getUInt64FromConstantOper(const MachineOperand &Operand) {
   if (Operand.isImm())
     return Operand.getImm();
-  if (Operand.isCImm())
+  if (Operand.isCImm() && Operand.getCImm()->getValue().getActiveBits() <= 64)
     return Operand.getCImm()->getZExtValue();
   return std::nullopt;
 }
