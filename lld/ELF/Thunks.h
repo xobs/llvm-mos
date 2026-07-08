@@ -83,6 +83,9 @@ std::unique_ptr<Thunk> addThunk(Ctx &, const InputSection &isec,
 // are restricted.
 std::unique_ptr<Thunk> addLandingPadThunk(Ctx &, Symbol &s, int64_t a);
 
+// Create the shared MOS bank-restore epilogue thunk (emitted once in ROML).
+std::unique_ptr<Thunk> addMOSBankEpilogue(Ctx &ctx, Symbol &dummyDest);
+
 void writePPC32PltCallStub(Ctx &, uint8_t *buf, uint64_t gotPltVA,
                            const InputFile *file, int64_t addend);
 void writePPC64LoadAndBranch(Ctx &, uint8_t *buf, int64_t offset);

@@ -103,6 +103,9 @@ public:
   bool usedInExpression = false;
   bool inOverlay = false;
   bool firstInOverlay = false;
+  // For overlay sections, the zero-based index within the overlay group
+  // (0 for the first section, 1 for the second, etc.).  -1 for non-overlay.
+  int overlayIndex = -1;
 
   // Tracks whether the section has ever had an input section added to it, even
   // if the section was later removed (e.g. because it is a synthetic section

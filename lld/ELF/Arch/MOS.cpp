@@ -7,6 +7,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "InputFiles.h"
+#include "InputSection.h"
+#include "OutputSections.h"
 #include "Symbols.h"
 #include "Target.h"
 #include "lld/Common/ErrorHandler.h"
@@ -30,6 +32,9 @@ public:
   uint32_t calcEFlags() const override;
   RelExpr getRelExpr(RelType type, const Symbol &s,
                      const uint8_t *loc) const override;
+  bool needsThunk(RelExpr expr, RelType type, const InputFile *file,
+                  uint64_t branchAddr, const Symbol &s,
+                  int64_t a) const override;
   void relocate(uint8_t *loc, const Relocation &rel,
                 uint64_t val) const override;
 };
@@ -38,6 +43,7 @@ public:
 MOS::MOS(Ctx &ctx) : TargetInfo(ctx) {
   defaultMaxPageSize = 1;
   defaultCommonPageSize = 1;
+  needsThunks = true;
 }
 
 static uint32_t getEFlags(InputFile *file) {
@@ -75,6 +81,66 @@ RelExpr MOS::getRelExpr(RelType type, const Symbol &s,
   default:
     return R_ABS;
   }
+}
+
+// Return the overlay index of the output section containing the given symbol,
+// or -1 if the symbol is not in an overlay.
+static int getOverlayIndex(const Ctx &ctx, const Symbol &s) {
+  OutputSection *os = s.getOutputSection();
+  if (!os || !os->inOverlay)
+    return -1;
+  return os->overlayIndex;
+}
+
+// Return the overlay index of the output section containing the given address,
+// or -1 if not in an overlay.
+static int getCallerOverlayIndex(const Ctx &ctx,
+                                 ArrayRef<OutputSection *> outputSections,
+                                 uint64_t addr) {
+  for (OutputSection *os : outputSections) {
+    if (!os->inOverlay)
+      continue;
+    if (addr >= os->addr && addr < os->addr + os->size)
+      return os->overlayIndex;
+  }
+  return -1;
+}
+
+bool MOS::needsThunk(RelExpr expr, RelType type, const InputFile *file,
+                     uint64_t branchAddr, const Symbol &s,
+                     int64_t a) const {
+  // Only generate thunks for 16-bit address relocations (JSR/JMP operands
+  // and function pointer loads).
+  if (type != R_MOS_ADDR16 && type != R_MOS_ADDR16_LO &&
+      type != R_MOS_ADDR16_HI)
+    return false;
+
+  int targetIdx = getOverlayIndex(ctx, s);
+  // Target is not in an overlay — no thunk needed.
+  if (targetIdx < 0)
+    return false;
+
+  // Find the caller's overlay index from branchAddr.
+  int callerIdx = -1;
+  for (OutputSection *os : ctx.outputSections) {
+    if (branchAddr >= os->addr && branchAddr < os->addr + os->size) {
+      if (os->inOverlay)
+        callerIdx = os->overlayIndex;
+      break;
+    }
+  }
+
+  // Same overlay section — no thunk needed.
+  if (callerIdx == targetIdx)
+    return false;
+
+  // Caller is not in an overlay (e.g. ROML) calling overlay bank 0:
+  // bank 0 is the default runtime bank and is always active, so no thunk.
+  if (callerIdx < 0 && targetIdx == 0)
+    return false;
+
+  // Cross-bank call or non-overlay → non-default bank: needs a thunk.
+  return true;
 }
 
 // Note: The high two bytes of the 16-bit address space are often used for

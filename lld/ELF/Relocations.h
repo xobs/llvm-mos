@@ -183,6 +183,10 @@ private:
 
   ThunkSection *getISThunkSec(InputSection *isec);
 
+  // For MOS: find or create a ThunkSection in the non-overlay code section
+  // (e.g. ROML) where bank-switching thunks must live.
+  ThunkSection *getMOSThunkSec(ArrayRef<OutputSection *> outputSections);
+
   void createInitialThunkSections(ArrayRef<OutputSection *> outputSections);
 
   std::pair<Thunk *, bool> getThunk(InputSection *isec, Relocation &rel,
@@ -222,6 +226,11 @@ private:
   // The Mips LA25 Thunk is an example of an inline ThunkSection, as is
   // the AArch64BTLandingPadThunk.
   llvm::DenseMap<InputSection *, ThunkSection *> thunkedSections;
+
+  // Cached ThunkSection in the non-overlay section for MOS bank thunks.
+  ThunkSection *mosRomlThunkSec = nullptr;
+  // Owns the MOS bank epilogue thunk (not tied to a specific symbol).
+  std::unique_ptr<Thunk> mosEpilogue;
 
   // Record landing pads, generated for a section + offset destination.
   // Landling pads are alternative entry points for destinations that need

@@ -1706,6 +1706,40 @@ ThunkSection *ThunkCreator::getISThunkSec(InputSection *isec) {
   return nullptr;
 }
 
+// For MOS: find or create a ThunkSection in the first non-overlay executable
+// output section (typically ROML).  All bank-switching thunks are placed here
+// because ROML is always visible regardless of the active ROMH bank.
+ThunkSection *
+ThunkCreator::getMOSThunkSec(ArrayRef<OutputSection *> outputSections) {
+  if (mosRomlThunkSec)
+    return mosRomlThunkSec;
+
+  for (OutputSection *os : outputSections) {
+    if (os->inOverlay || !(os->flags & SHF_EXECINSTR))
+      continue;
+    for (SectionCommand *cmd : os->commands) {
+      auto *isd = dyn_cast<InputSectionDescription>(cmd);
+      if (!isd || isd->sections.empty())
+        continue;
+      uint64_t off = isd->sections.back()->outSecOff +
+                     isd->sections.back()->getSize();
+      mosRomlThunkSec = addThunkSection(os, isd, off);
+
+      // Create the shared bank-restore epilogue as the first thunk.
+      // All MOSBankThunks JMP to __mos_bank_epilogue by symbol lookup.
+      Symbol *dummy = ctx.symtab->find("_start");
+      if (dummy) {
+        mosEpilogue = addMOSBankEpilogue(ctx, *dummy);
+        mosRomlThunkSec->addThunk(mosEpilogue.get());
+        allThunks.push_back(mosEpilogue.get());
+      }
+
+      return mosRomlThunkSec;
+    }
+  }
+  return nullptr;
+}
+
 // Create one or more ThunkSections per OS that can be used to place Thunks.
 // We attempt to place the ThunkSections using the following desirable
 // properties:
@@ -1959,7 +1993,9 @@ bool ThunkCreator::createThunks(uint32_t pass,
             if (isNew) {
               // Find or create a ThunkSection for the new Thunk
               ThunkSection *ts;
-              if (auto *tis = t->getTargetInputSection())
+              if (ctx.arg.emachine == EM_MOS)
+                ts = getMOSThunkSec(outputSections);
+              else if (auto *tis = t->getTargetInputSection())
                 ts = getISThunkSec(tis);
               else
                 ts = getISDThunkSec(os, isec, isd, rel, src);

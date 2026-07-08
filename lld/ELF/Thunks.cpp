@@ -42,6 +42,9 @@ using namespace llvm::ELF;
 using namespace lld;
 using namespace lld::elf;
 
+// The epilogue symbol for MOS bank thunks, set by MOSBankEpilogue::addSymbols.
+static Defined *mosBankEpilogueSym = nullptr;
+
 namespace {
 
 // Base class for AArch64 thunks.
@@ -411,6 +414,51 @@ class AVRThunk : public Thunk {
 public:
   AVRThunk(Ctx &ctx, Symbol &dest, int64_t addend) : Thunk(ctx, dest, addend) {}
   uint32_t size() override { return 4; }
+  void writeTo(uint8_t *buf) override;
+  void addSymbols(ThunkSection &isec) override;
+};
+
+// MOS bank-switching thunk for cross-overlay calls (e.g. EasyFlash cartridges).
+// Saves the current bank, switches to the target bank, calls the target via
+// JSR, then jumps to a shared epilogue that restores the previous bank.
+//
+// Layout (20 bytes):
+//   STA $23       ; save A in SAVED_BANK ZP slot
+//   LDA $22       ; load CURRENT_BANK
+//   PHA           ; push old bank
+//   LDA #bank     ; target bank number
+//   STA $22       ; CURRENT_BANK = target
+//   STA $DE00     ; switch hardware bank
+//   LDA $23       ; restore A
+//   JSR target    ; call into target bank
+//   JMP epilogue  ; restore bank and return
+class MOSBankThunk : public Thunk {
+public:
+  MOSBankThunk(Ctx &ctx, Symbol &dest, int64_t addend, int bankNum)
+      : Thunk(ctx, dest, addend), bank(bankNum) {
+    alignment = 1;
+  }
+  uint32_t size() override { return 20; }
+  void writeTo(uint8_t *buf) override;
+  void addSymbols(ThunkSection &isec) override;
+
+private:
+  int bank;
+};
+
+// Shared epilogue for MOS bank thunks (11 bytes, emitted once):
+//   STA $23       ; save A
+//   PLA           ; pop old bank
+//   STA $22       ; CURRENT_BANK = old
+//   STA $DE00     ; switch hardware bank
+//   LDA $23       ; restore A
+//   RTS
+class MOSBankEpilogue : public Thunk {
+public:
+  MOSBankEpilogue(Ctx &ctx, Symbol &dest) : Thunk(ctx, dest, 0) {
+    alignment = 1;
+  }
+  uint32_t size() override { return 11; }
   void writeTo(uint8_t *buf) override;
   void addSymbols(ThunkSection &isec) override;
 };
@@ -1245,6 +1293,62 @@ void AVRThunk::addSymbols(ThunkSection &isec) {
             isec);
 }
 
+void MOSBankThunk::writeTo(uint8_t *buf) {
+  uint64_t target = destination.getVA(ctx);
+  // Find the epilogue symbol address — it's named __mos_bank_epilogue.
+  // We resolve it lazily via the thunk's own section base.
+  // For now, write placeholder; epilogue address is patched by relocation.
+
+  // STA $23 (ZP store, 2 bytes: opcode $85, operand $23)
+  buf[0] = 0x85; buf[1] = 0x23;
+  // LDA $22 (ZP load, 2 bytes: opcode $A5, operand $22)
+  buf[2] = 0xA5; buf[3] = 0x22;
+  // PHA (1 byte: opcode $48)
+  buf[4] = 0x48;
+  // LDA #bank (immediate, 2 bytes: opcode $A9, operand bank)
+  buf[5] = 0xA9; buf[6] = static_cast<uint8_t>(bank);
+  // STA $22 (ZP store, 2 bytes)
+  buf[7] = 0x85; buf[8] = 0x22;
+  // STA $DE00 (absolute store, 3 bytes: opcode $8D, addr lo, addr hi)
+  buf[9] = 0x8D; buf[10] = 0x00; buf[11] = 0xDE;
+  // LDA $23 (ZP load, 2 bytes)
+  buf[12] = 0xA5; buf[13] = 0x23;
+  // JSR target (3 bytes: opcode $20, addr lo, addr hi)
+  buf[14] = 0x20;
+  buf[15] = static_cast<uint8_t>(target & 0xFF);
+  buf[16] = static_cast<uint8_t>((target >> 8) & 0xFF);
+  // JMP epilogue (3 bytes: opcode $4C, addr lo, addr hi)
+  buf[17] = 0x4C;
+  uint64_t epiAddr = mosBankEpilogueSym ? mosBankEpilogueSym->getVA(ctx) : 0;
+  buf[18] = static_cast<uint8_t>(epiAddr & 0xFF);
+  buf[19] = static_cast<uint8_t>((epiAddr >> 8) & 0xFF);
+}
+
+void MOSBankThunk::addSymbols(ThunkSection &isec) {
+  addSymbol(ctx.saver.save("__MOSBankThunk_" + destination.getName()),
+            STT_FUNC, 0, isec);
+}
+
+void MOSBankEpilogue::writeTo(uint8_t *buf) {
+  // STA $23
+  buf[0] = 0x85; buf[1] = 0x23;
+  // PLA
+  buf[2] = 0x68;
+  // STA $22
+  buf[3] = 0x85; buf[4] = 0x22;
+  // STA $DE00
+  buf[5] = 0x8D; buf[6] = 0x00; buf[7] = 0xDE;
+  // LDA $23
+  buf[8] = 0xA5; buf[9] = 0x23;
+  // RTS
+  buf[10] = 0x60;
+}
+
+void MOSBankEpilogue::addSymbols(ThunkSection &isec) {
+  mosBankEpilogueSym =
+      addSymbol(ctx.saver.save("__mos_bank_epilogue"), STT_FUNC, 0, isec);
+}
+
 // Write MIPS LA25 thunk code to call PIC function from the non-PIC one.
 void MipsThunk::writeTo(uint8_t *buf) {
   uint64_t s = destination.getVA(ctx);
@@ -1730,6 +1834,16 @@ static std::unique_ptr<Thunk> addThunkArm(Ctx &ctx, const InputSection &isec,
   llvm_unreachable("");
 }
 
+std::unique_ptr<Thunk> elf::addMOSBankEpilogue(Ctx &ctx, Symbol &dummyDest) {
+  return std::make_unique<MOSBankEpilogue>(ctx, dummyDest);
+}
+
+static std::unique_ptr<Thunk> addThunkMOS(Ctx &ctx, Symbol &s, int64_t a) {
+  OutputSection *os = s.getOutputSection();
+  int bankNum = (os && os->inOverlay) ? os->overlayIndex : 0;
+  return std::make_unique<MOSBankThunk>(ctx, s, a, bankNum);
+}
+
 static std::unique_ptr<Thunk> addThunkAVR(Ctx &ctx, RelType type, Symbol &s,
                                           int64_t a) {
   switch (type) {
@@ -1822,6 +1936,8 @@ std::unique_ptr<Thunk> elf::addThunk(Ctx &ctx, const InputSection &isec,
     return addThunkArm(ctx, isec, rel.type, s, a);
   case EM_AVR:
     return addThunkAVR(ctx, rel.type, s, a);
+  case EM_MOS:
+    return addThunkMOS(ctx, s, a);
   case EM_MIPS:
     return addThunkMips(ctx, rel.type, s);
   case EM_PPC:

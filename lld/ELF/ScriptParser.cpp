@@ -596,8 +596,11 @@ SmallVector<SectionCommand *, 0> ScriptParser::readOverlay() {
     v.push_back(osd);
     prev = &osd->osec;
   }
-  if (!v.empty())
+  if (!v.empty()) {
     static_cast<OutputDesc *>(v.front())->osec.firstInOverlay = true;
+    for (int i = 0, e = v.size(); i < e; ++i)
+      static_cast<OutputDesc *>(v[i])->osec.overlayIndex = i;
+  }
   if (consume(">")) {
     StringRef regionName = readName();
     for (SectionCommand *od : v)
