@@ -40,7 +40,15 @@
 using namespace llvm;
 
 MOSFrameLowering::MOSFrameLowering()
-    : TargetFrameLowering(StackGrowsDown, /*StackAlignment=*/Align(1),
+    // The soft stack must be kept 2-byte aligned: pointers on this target are
+    // two bytes, and Rust (and LLVM in general) relies on pointer-sized stack
+    // objects being 2-aligned for niche optimizations (e.g. the low bit of a
+    // pointer used as an enum discriminant).  A byte-aligned soft stack lets an
+    // `align 2` alloca land on an odd address whenever the running soft-stack
+    // pointer is odd, which silently corrupts such niches.  Since MOS performs
+    // no dynamic stack realignment, the stack alignment itself must be 2 so that
+    // PrologEpilogInserter rounds frames up and keeps the pointer aligned.
+    : TargetFrameLowering(StackGrowsDown, /*StackAlignment=*/Align(2),
                           /*LocalAreaOffset=*/0) {}
 
 bool MOSFrameLowering::usesStaticStack(const MachineFunction &MF) const {
