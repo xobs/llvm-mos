@@ -448,22 +448,22 @@ public:
   void addSymbols(ThunkSection &isec) override;
 };
 
-// Shared epilogue for MOS bank thunks (10 bytes, emitted once):
-//   TAY           ; save return A in Y
+// Shared epilogue for MOS bank thunks (11 bytes, emitted once):
+//   STA $23       ; save return A in reserved scratch
 //   PLA           ; pop old bank
 //   STA $22       ; CURRENT_BANK = old
 //   STA $DE00     ; switch hardware bank
-//   TYA           ; restore return A
+//   LDA $23       ; restore return A
 //   RTS
-// (The prologue saves the incoming A in ZP $23 rather than on the stack, so
-//  the epilogue pops only the old bank byte and never touches X — a 16-bit
-//  return value in A:X is preserved.)
+// (The prologue saves the incoming A in ZP $23 too, and pushes only the old
+//  bank byte.  Neither prologue nor epilogue touch X or Y, so a multi-register
+//  return value in A:X:Y is fully preserved.)
 class MOSBankEpilogue : public Thunk {
 public:
   MOSBankEpilogue(Ctx &ctx, Symbol &dest) : Thunk(ctx, dest, 0) {
     alignment = 1;
   }
-  uint32_t size() override { return 10; }
+  uint32_t size() override { return 11; }
   void writeTo(uint8_t *buf) override;
   void addSymbols(ThunkSection &isec) override;
 };
@@ -1347,23 +1347,24 @@ void MOSBankThunk::addSymbols(ThunkSection &isec) {
 }
 
 void MOSBankEpilogue::writeTo(uint8_t *buf) {
-  // The prologue now saves A in ZP $23 (not on the stack) and pushes only the
-  // old bank byte, so the epilogue pops just that one byte.  X is never touched
-  // here, so a 16-bit return value in A:X survives.
-  //   TAY        ; save return A (low byte) in Y
+  // The prologue pushes only the old bank byte, so the epilogue pops just that
+  // one byte.  To preserve the callee's return value in *all* registers, save
+  // the return A in the reserved ZP scratch $23 across the bank restore instead
+  // of parking it in Y.  The earlier version used TAY/TYA, which clobbered Y —
+  // and a multi-register return (e.g. a slice/fat pointer whose length byte
+  // comes back in Y) would be corrupted.  X and Y are now both untouched here.
+  //   STA $23    ; save return A in reserved scratch
   //   PLA        ; pop old bank
   //   STA $22    ; CURRENT_BANK = old
   //   STA $DE00  ; switch hardware bank
-  //   TYA        ; restore return A
+  //   LDA $23    ; restore return A
   //   RTS
-  buf[0] = 0xA8;
-  buf[1] = 0x68;
-  buf[2] = 0x85; buf[3] = 0x22;
-  buf[4] = 0x8D; buf[5] = 0x00; buf[6] = 0xDE;
-  buf[7] = 0x98;
-  buf[8] = 0x60;
-  // Padding (unreachable) to keep the epilogue size stable at 10 bytes.
-  buf[9] = 0xEA; // NOP
+  buf[0] = 0x85; buf[1] = 0x23;
+  buf[2] = 0x68;
+  buf[3] = 0x85; buf[4] = 0x22;
+  buf[5] = 0x8D; buf[6] = 0x00; buf[7] = 0xDE;
+  buf[8] = 0xA5; buf[9] = 0x23;
+  buf[10] = 0x60;
 }
 
 void MOSBankEpilogue::addSymbols(ThunkSection &isec) {
