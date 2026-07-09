@@ -83,64 +83,102 @@ RelExpr MOS::getRelExpr(RelType type, const Symbol &s,
   }
 }
 
-// Return the overlay index of the output section containing the given symbol,
-// or -1 if the symbol is not in an overlay.
-static int getOverlayIndex(const Ctx &ctx, const Symbol &s) {
-  OutputSection *os = s.getOutputSection();
-  if (!os || !os->inOverlay)
+// Compute the bank number for an address within a banked overlay section.
+// Returns -1 if the section has no bankSize (not auto-split) or the address
+// is not in the section.
+static int getBank(OutputSection *os, uint64_t addr) {
+  if (!os || !os->inOverlay || os->bankSize == 0)
     return -1;
-  return os->overlayIndex;
+  if (addr < os->addr || addr >= os->addr + os->size)
+    return -1;
+  return (addr - os->addr) / os->bankSize;
 }
 
-// Return the overlay index of the output section containing the given address,
-// or -1 if not in an overlay.
-static int getCallerOverlayIndex(const Ctx &ctx,
-                                 ArrayRef<OutputSection *> outputSections,
-                                 uint64_t addr) {
-  for (OutputSection *os : outputSections) {
-    if (!os->inOverlay)
-      continue;
-    if (addr >= os->addr && addr < os->addr + os->size)
-      return os->overlayIndex;
+// Find the banked overlay section containing addr, and return the bank number.
+// Returns {nullptr, -1} if addr is not in any banked overlay.
+static std::pair<OutputSection *, int>
+findBankedSection(const Ctx &ctx, uint64_t addr) {
+  for (OutputSection *os : ctx.outputSections) {
+    int bank = getBank(os, addr);
+    if (bank >= 0)
+      return {os, bank};
   }
-  return -1;
+  return {nullptr, -1};
+}
+
+// Find the output section containing addr.  Returns nullptr if not found.
+static OutputSection *findSection(const Ctx &ctx, uint64_t addr) {
+  for (OutputSection *os : ctx.outputSections) {
+    if (addr >= os->addr && addr < os->addr + os->size)
+      return os;
+  }
+  return nullptr;
 }
 
 bool MOS::needsThunk(RelExpr expr, RelType type, const InputFile *file,
                      uint64_t branchAddr, const Symbol &s,
                      int64_t a) const {
-  // Only generate thunks for 16-bit address relocations (JSR/JMP operands
-  // and function pointer loads).
   if (type != R_MOS_ADDR16 && type != R_MOS_ADDR16_LO &&
-      type != R_MOS_ADDR16_HI)
+      type != R_MOS_ADDR16_HI && type != R_MOS_FK_DATA_4)
     return false;
 
-  int targetIdx = getOverlayIndex(ctx, s);
-  // Target is not in an overlay — no thunk needed.
-  if (targetIdx < 0)
+  OutputSection *targetOS = s.getOutputSection();
+
+  if (!targetOS || !targetOS->inOverlay || targetOS->bankSize == 0)
     return false;
 
-  // Find the caller's overlay index from branchAddr.
-  int callerIdx = -1;
+  uint64_t targetVA = s.getVA(ctx, a);
+  int targetBank = getBank(targetOS, targetVA);
+  if (targetBank < 0)
+    return false;
+
+  // FK_DATA_4: embedded function pointers (e.g. vtables) can be called from
+  // any bank context via indirect dispatch, so always route through a thunk.
+  if (type == R_MOS_FK_DATA_4)
+    return true;
+
+  // A reference from a non-executable section (e.g. .rodata, .data) is a
+  // stored pointer, not a JSR/JMP operand.  Such pointers may be loaded and
+  // called indirectly (via __call_indir) from any bank context, so they must
+  // always resolve to a thunk — even for bank-0 targets.
+  OutputSection *srcOS = findSection(ctx, branchAddr);
+  if (srcOS && !(srcOS->flags & llvm::ELF::SHF_EXECINSTR))
+    return true;
+
+  // ADDR16_LO / ADDR16_HI are used to load function/data pointer addresses
+  // into registers.  The resulting pointer may be called later from any
+  // bank context (e.g. passed as a callback to code in another bank), so
+  // always route through a thunk — even for bank 0 targets from ROML.
+  if (type == R_MOS_ADDR16_LO || type == R_MOS_ADDR16_HI)
+    return true;
+
+  // ADDR16 (direct JSR/JMP): only thunk if crossing banks.
+  auto [callerOS, callerBank] = findBankedSection(ctx, branchAddr);
+
+  if (callerOS == targetOS && callerBank == targetBank)
+    return false;
+
+  if (!callerOS && targetBank == 0)
+    return false;
+
+  return true;
+}
+
+// If val is a virtual address inside a banked overlay section whose VAs extend
+// past 0xFFFF, remap it to the physical (in-bank) address so that the 16-bit
+// relocation is correct.  Cross-bank references should already have been
+// redirected to thunks by needsThunk(), so only same-bank (intra-bank)
+// references reach here.
+static uint64_t remapBankedAddr(const Ctx &ctx, uint64_t val) {
   for (OutputSection *os : ctx.outputSections) {
-    if (branchAddr >= os->addr && branchAddr < os->addr + os->size) {
-      if (os->inOverlay)
-        callerIdx = os->overlayIndex;
-      break;
+    if (!os->inOverlay || os->bankSize == 0)
+      continue;
+    if (val >= os->addr && val < os->addr + os->size) {
+      uint64_t offset = val - os->addr;
+      return os->addr + (offset % os->bankSize);
     }
   }
-
-  // Same overlay section — no thunk needed.
-  if (callerIdx == targetIdx)
-    return false;
-
-  // Caller is not in an overlay (e.g. ROML) calling overlay bank 0:
-  // bank 0 is the default runtime bank and is always active, so no thunk.
-  if (callerIdx < 0 && targetIdx == 0)
-    return false;
-
-  // Cross-bank call or non-overlay → non-default bank: needs a thunk.
-  return true;
+  return val;
 }
 
 // Note: The high two bytes of the 16-bit address space are often used for
@@ -181,12 +219,15 @@ void MOS::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
     write16le(loc, (read16le(loc) & ~0x1fff) | (val & 0x1fff));
     break;
   case R_MOS_ADDR16:
+    val = remapBankedAddr(ctx, val);
     write16le(loc, static_cast<unsigned short>(val));
     break;
   case R_MOS_ADDR16_LO:
+    val = remapBankedAddr(ctx, val);
     *loc = static_cast<unsigned char>(val);
     break;
   case R_MOS_ADDR16_HI:
+    val = remapBankedAddr(ctx, val);
     *loc = static_cast<unsigned char>(val >> 8);
     break;
   case R_MOS_ADDR24:
@@ -210,6 +251,7 @@ void MOS::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
     *loc = static_cast<unsigned char>(val >> 16);
     break;
   case R_MOS_FK_DATA_4:
+    val = remapBankedAddr(ctx, val);
     write32le(loc, static_cast<unsigned long>(val));
     break;
   case R_MOS_FK_DATA_8:

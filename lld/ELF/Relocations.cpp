@@ -1461,9 +1461,12 @@ static bool mergeCmp(const InputSection *a, const InputSection *b) {
 // InputSectionDescription::Sections.
 static void forEachInputSectionDescription(
     ArrayRef<OutputSection *> outputSections,
-    llvm::function_ref<void(OutputSection *, InputSectionDescription *)> fn) {
+    llvm::function_ref<void(OutputSection *, InputSectionDescription *)> fn,
+    bool includeData = false) {
   for (OutputSection *os : outputSections) {
-    if (!(os->flags & SHF_ALLOC) || !(os->flags & SHF_EXECINSTR))
+    if (!(os->flags & SHF_ALLOC))
+      continue;
+    if (!includeData && !(os->flags & SHF_EXECINSTR))
       continue;
     for (SectionCommand *bc : os->commands)
       if (auto *isd = dyn_cast<InputSectionDescription>(bc))
@@ -1717,25 +1720,26 @@ ThunkCreator::getMOSThunkSec(ArrayRef<OutputSection *> outputSections) {
   for (OutputSection *os : outputSections) {
     if (os->inOverlay || !(os->flags & SHF_EXECINSTR))
       continue;
+    InputSectionDescription *lastIsd = nullptr;
     for (SectionCommand *cmd : os->commands) {
       auto *isd = dyn_cast<InputSectionDescription>(cmd);
-      if (!isd || isd->sections.empty())
-        continue;
-      uint64_t off = isd->sections.back()->outSecOff +
-                     isd->sections.back()->getSize();
-      mosRomlThunkSec = addThunkSection(os, isd, off);
-
-      // Create the shared bank-restore epilogue as the first thunk.
-      // All MOSBankThunks JMP to __mos_bank_epilogue by symbol lookup.
-      Symbol *dummy = ctx.symtab->find("_start");
-      if (dummy) {
-        mosEpilogue = addMOSBankEpilogue(ctx, *dummy);
-        mosRomlThunkSec->addThunk(mosEpilogue.get());
-        allThunks.push_back(mosEpilogue.get());
-      }
-
-      return mosRomlThunkSec;
+      if (isd && !isd->sections.empty())
+        lastIsd = isd;
     }
+    if (!lastIsd)
+      continue;
+    uint64_t off = lastIsd->sections.back()->outSecOff +
+                   lastIsd->sections.back()->getSize();
+    mosRomlThunkSec = addThunkSection(os, lastIsd, off);
+
+    Symbol *dummy = ctx.symtab->find("_start");
+    if (dummy) {
+      mosEpilogue = addMOSBankEpilogue(ctx, *dummy);
+      mosRomlThunkSec->addThunk(mosEpilogue.get());
+      allThunks.push_back(mosEpilogue.get());
+    }
+
+    return mosRomlThunkSec;
   }
   return nullptr;
 }
@@ -1970,9 +1974,12 @@ bool ThunkCreator::createThunks(uint32_t pass,
   // We separate the creation of ThunkSections from the insertion of the
   // ThunkSections as ThunkSections are not always inserted into the same
   // InputSectionDescription as the caller.
+  // For MOS, also scan data sections (e.g. .rodata) for function pointer
+  // relocations (FK_DATA_4) that need bank-switching thunks.
+  bool includeData = ctx.arg.emachine == EM_MOS;
   forEachInputSectionDescription(
       outputSections, [&](OutputSection *os, InputSectionDescription *isd) {
-        for (InputSection *isec : isd->sections)
+        for (InputSection *isec : isd->sections) {
           for (Relocation &rel : isec->relocs()) {
             uint64_t src = isec->getVA(rel.offset);
 
@@ -2014,10 +2021,11 @@ bool ThunkCreator::createThunks(uint32_t pass,
             if (ctx.arg.emachine != EM_MIPS)
               rel.addend = -getPCBias(ctx, *isec, rel);
           }
+        }
 
         for (auto &p : isd->thunkSections)
           addressesChanged |= p.first->assignOffsets();
-      });
+      }, includeData);
 
   for (auto &p : thunkedSections)
     addressesChanged |= p.second->assignOffsets();

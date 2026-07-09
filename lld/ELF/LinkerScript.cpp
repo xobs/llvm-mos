@@ -1286,6 +1286,22 @@ bool LinkerScript::assignOffsets(OutputSection *sec) {
       // disable the default handling if the return value is true.
       if (!(synthesizeAlign && ctx.target->synthesizeAlign(dot, isec)))
         dot = alignToPowerOf2(dot, isec->addralign);
+      // For banked overlay sections, prevent InputSections from straddling
+      // bank boundaries by inserting padding before the section.
+      if (sec->bankSize > 0 && isec->getSize() > 0) {
+        uint64_t off = dot - sec->addr;
+        uint64_t bankStart = (off / sec->bankSize) * sec->bankSize;
+        uint64_t bankEnd = bankStart + sec->bankSize;
+        if (off + isec->getSize() > bankEnd && off > bankStart) {
+          uint64_t pad = bankEnd - off;
+          dot += pad;
+          expandOutputSection(pad);
+        }
+        if (isec->getSize() > sec->bankSize)
+          warn("section '" + isec->name + "' (" + Twine(isec->getSize()) +
+               " bytes) exceeds bank size (" + Twine(sec->bankSize) +
+               " bytes) and will straddle bank boundaries");
+      }
       isec->outSecOff = dot - sec->addr;
       dot += isec->getSize();
 

@@ -106,6 +106,10 @@ public:
   // For overlay sections, the zero-based index within the overlay group
   // (0 for the first section, 1 for the second, etc.).  -1 for non-overlay.
   int overlayIndex = -1;
+  // For overlay sections with auto-split banking: the size of each physical
+  // bank.  When > 0, the linker auto-splits the section into banks and
+  // generates cross-bank thunks.  Set via BANK_SIZE() in the OVERLAY command.
+  uint64_t bankSize = 0;
 
   // Tracks whether the section has ever had an input section added to it, even
   // if the section was later removed (e.g. because it is a synthetic section

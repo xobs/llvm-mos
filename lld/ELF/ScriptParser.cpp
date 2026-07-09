@@ -575,6 +575,9 @@ SmallVector<SectionCommand *, 0> ScriptParser::readOverlay() {
   }
   bool noCrossRefs = consume("NOCROSSREFS");
   Expr lmaExpr = consume("AT") ? readParenExpr() : Expr{};
+  uint64_t bankSize = 0;
+  if (consume("BANK_SIZE"))
+    bankSize = readParenExpr()().getValue();
   expect("{");
 
   SmallVector<SectionCommand *, 0> v;
@@ -598,8 +601,10 @@ SmallVector<SectionCommand *, 0> ScriptParser::readOverlay() {
   }
   if (!v.empty()) {
     static_cast<OutputDesc *>(v.front())->osec.firstInOverlay = true;
-    for (int i = 0, e = v.size(); i < e; ++i)
+    for (int i = 0, e = v.size(); i < e; ++i) {
       static_cast<OutputDesc *>(v[i])->osec.overlayIndex = i;
+      static_cast<OutputDesc *>(v[i])->osec.bankSize = bankSize;
+    }
   }
   if (consume(">")) {
     StringRef regionName = readName();

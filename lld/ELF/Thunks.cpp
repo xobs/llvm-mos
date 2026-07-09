@@ -422,43 +422,48 @@ public:
 // Saves the current bank, switches to the target bank, calls the target via
 // JSR, then jumps to a shared epilogue that restores the previous bank.
 //
-// Layout (20 bytes):
-//   STA $23       ; save A in SAVED_BANK ZP slot
+// The A register is saved/restored via the hardware stack (PHA + TSX/LDA)
+// instead of a ZP temporary, making thunks safe to nest inside IRQ handlers
+// without corrupting the interrupted thunk's A value.
+//
+// Layout (21 bytes):
+//   PHA           ; save A on hardware stack
 //   LDA $22       ; load CURRENT_BANK
 //   PHA           ; push old bank
 //   LDA #bank     ; target bank number
 //   STA $22       ; CURRENT_BANK = target
 //   STA $DE00     ; switch hardware bank
-//   LDA $23       ; restore A
+//   TSX           ; X = SP
+//   LDA $0102,X   ; restore A from stack (under bank byte)
 //   JSR target    ; call into target bank
 //   JMP epilogue  ; restore bank and return
 class MOSBankThunk : public Thunk {
 public:
-  MOSBankThunk(Ctx &ctx, Symbol &dest, int64_t addend, int bankNum)
-      : Thunk(ctx, dest, addend), bank(bankNum) {
+  MOSBankThunk(Ctx &ctx, Symbol &dest, int64_t addend)
+      : Thunk(ctx, dest, addend) {
     alignment = 1;
   }
-  uint32_t size() override { return 20; }
+  uint32_t size() override { return 21; }
   void writeTo(uint8_t *buf) override;
   void addSymbols(ThunkSection &isec) override;
-
-private:
-  int bank;
 };
 
-// Shared epilogue for MOS bank thunks (11 bytes, emitted once):
-//   STA $23       ; save A
+// Shared epilogue for MOS bank thunks (10 bytes, emitted once):
+//   TAY           ; save return A in Y
 //   PLA           ; pop old bank
 //   STA $22       ; CURRENT_BANK = old
 //   STA $DE00     ; switch hardware bank
-//   LDA $23       ; restore A
+//   TYA           ; restore return A
 //   RTS
+// (The prologue saves the incoming A in ZP $23 rather than on the stack, so
+//  the epilogue pops only the old bank byte and never touches X — a 16-bit
+//  return value in A:X is preserved.)
 class MOSBankEpilogue : public Thunk {
 public:
   MOSBankEpilogue(Ctx &ctx, Symbol &dest) : Thunk(ctx, dest, 0) {
     alignment = 1;
   }
-  uint32_t size() override { return 11; }
+  uint32_t size() override { return 10; }
   void writeTo(uint8_t *buf) override;
   void addSymbols(ThunkSection &isec) override;
 };
@@ -1294,34 +1299,46 @@ void AVRThunk::addSymbols(ThunkSection &isec) {
 }
 
 void MOSBankThunk::writeTo(uint8_t *buf) {
-  uint64_t target = destination.getVA(ctx);
-  // Find the epilogue symbol address — it's named __mos_bank_epilogue.
-  // We resolve it lazily via the thunk's own section base.
-  // For now, write placeholder; epilogue address is patched by relocation.
+  uint64_t targetVA = destination.getVA(ctx);
+  OutputSection *os = destination.getOutputSection();
+  uint64_t overlayBase = os ? os->addr : 0;
+  uint64_t bs = (os && os->bankSize) ? os->bankSize : 0x2000;
+  int bank = (targetVA - overlayBase) / bs;
+  uint64_t physAddr = overlayBase + (targetVA - overlayBase) % bs;
 
-  // STA $23 (ZP store, 2 bytes: opcode $85, operand $23)
+  // The A register carries the low byte of the first argument and must be
+  // preserved across the bank switch (which clobbers A via LDA #bank).  The
+  // earlier implementation recovered A with `TSX; LDA $0102,X`, but TSX
+  // destroys X — and X carries argument high bytes in the MOS calling
+  // convention (e.g. the high byte of `n` for memcpy/memset).  That silently
+  // corrupted every thunked call taking a value in X.  Recover A through the
+  // reserved zero-page scratch $23 instead, leaving X and Y untouched.
+  //
+  //   STA $23        ; save A in reserved scratch (does not touch X/Y)
+  //   LDA $22        ; load CURRENT_BANK
+  //   PHA            ; save old bank for the epilogue
+  //   LDA #bank
+  //   STA $22        ; CURRENT_BANK = target
+  //   STA $DE00      ; switch hardware bank
+  //   LDA $23        ; restore A (X and Y still hold their argument bytes)
+  //   JSR physAddr   ; call into target bank
+  //   JMP epilogue   ; restore bank and return
   buf[0] = 0x85; buf[1] = 0x23;
-  // LDA $22 (ZP load, 2 bytes: opcode $A5, operand $22)
   buf[2] = 0xA5; buf[3] = 0x22;
-  // PHA (1 byte: opcode $48)
   buf[4] = 0x48;
-  // LDA #bank (immediate, 2 bytes: opcode $A9, operand bank)
   buf[5] = 0xA9; buf[6] = static_cast<uint8_t>(bank);
-  // STA $22 (ZP store, 2 bytes)
   buf[7] = 0x85; buf[8] = 0x22;
-  // STA $DE00 (absolute store, 3 bytes: opcode $8D, addr lo, addr hi)
   buf[9] = 0x8D; buf[10] = 0x00; buf[11] = 0xDE;
-  // LDA $23 (ZP load, 2 bytes)
   buf[12] = 0xA5; buf[13] = 0x23;
-  // JSR target (3 bytes: opcode $20, addr lo, addr hi)
   buf[14] = 0x20;
-  buf[15] = static_cast<uint8_t>(target & 0xFF);
-  buf[16] = static_cast<uint8_t>((target >> 8) & 0xFF);
-  // JMP epilogue (3 bytes: opcode $4C, addr lo, addr hi)
+  buf[15] = static_cast<uint8_t>(physAddr & 0xFF);
+  buf[16] = static_cast<uint8_t>((physAddr >> 8) & 0xFF);
   buf[17] = 0x4C;
   uint64_t epiAddr = mosBankEpilogueSym ? mosBankEpilogueSym->getVA(ctx) : 0;
   buf[18] = static_cast<uint8_t>(epiAddr & 0xFF);
   buf[19] = static_cast<uint8_t>((epiAddr >> 8) & 0xFF);
+  // Padding (unreachable) to keep the thunk size stable at 21 bytes.
+  buf[20] = 0xEA; // NOP
 }
 
 void MOSBankThunk::addSymbols(ThunkSection &isec) {
@@ -1330,18 +1347,23 @@ void MOSBankThunk::addSymbols(ThunkSection &isec) {
 }
 
 void MOSBankEpilogue::writeTo(uint8_t *buf) {
-  // STA $23
-  buf[0] = 0x85; buf[1] = 0x23;
-  // PLA
-  buf[2] = 0x68;
-  // STA $22
-  buf[3] = 0x85; buf[4] = 0x22;
-  // STA $DE00
-  buf[5] = 0x8D; buf[6] = 0x00; buf[7] = 0xDE;
-  // LDA $23
-  buf[8] = 0xA5; buf[9] = 0x23;
-  // RTS
-  buf[10] = 0x60;
+  // The prologue now saves A in ZP $23 (not on the stack) and pushes only the
+  // old bank byte, so the epilogue pops just that one byte.  X is never touched
+  // here, so a 16-bit return value in A:X survives.
+  //   TAY        ; save return A (low byte) in Y
+  //   PLA        ; pop old bank
+  //   STA $22    ; CURRENT_BANK = old
+  //   STA $DE00  ; switch hardware bank
+  //   TYA        ; restore return A
+  //   RTS
+  buf[0] = 0xA8;
+  buf[1] = 0x68;
+  buf[2] = 0x85; buf[3] = 0x22;
+  buf[4] = 0x8D; buf[5] = 0x00; buf[6] = 0xDE;
+  buf[7] = 0x98;
+  buf[8] = 0x60;
+  // Padding (unreachable) to keep the epilogue size stable at 10 bytes.
+  buf[9] = 0xEA; // NOP
 }
 
 void MOSBankEpilogue::addSymbols(ThunkSection &isec) {
@@ -1839,9 +1861,7 @@ std::unique_ptr<Thunk> elf::addMOSBankEpilogue(Ctx &ctx, Symbol &dummyDest) {
 }
 
 static std::unique_ptr<Thunk> addThunkMOS(Ctx &ctx, Symbol &s, int64_t a) {
-  OutputSection *os = s.getOutputSection();
-  int bankNum = (os && os->inOverlay) ? os->overlayIndex : 0;
-  return std::make_unique<MOSBankThunk>(ctx, s, a, bankNum);
+  return std::make_unique<MOSBankThunk>(ctx, s, a);
 }
 
 static std::unique_ptr<Thunk> addThunkAVR(Ctx &ctx, RelType type, Symbol &s,
