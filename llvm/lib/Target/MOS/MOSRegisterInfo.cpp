@@ -189,20 +189,30 @@ bool MOSRegisterInfo::saveScavengerRegister(MachineBasicBlock &MBB,
   case MOS::X:
   case MOS::Y:
   case MOS::P: {
-    // RC16/RC17/RC18 are reserved as emergency spill slots for A/X/Y.
-    // P can only be saved to the hard stack (PHP/PLP).
-    Register Save;
-    if (Reg == MOS::A) Save = MOS::RC16;
-    else if (Reg == MOS::X) Save = MOS::RC18;
-    else if (Reg == MOS::Y) Save = MOS::RC17;
-    else Save = MOS::RC16; // P uses same slot
+    // A and P can always use the hard stack (PHA/PLA and PHP/PLP exist on
+    // every 6502); X and Y additionally require PHX/PLX/PHY/PLY
+    // (hasGPRStackRegs).  This predicate must stay in sync with
+    // canSaveScavengerRegister.
     bool UseHardStack =
-        (pushPullBalanced(I, UseMI) &&
-         (Reg == MOS::A || Reg == MOS::X || Reg == MOS::P)) &&
-        (Reg != MOS::Y) && STI.hasGPRStackRegs();
-    // P can only go to hard stack.
-    if (Reg == MOS::P && !UseHardStack)
-      UseHardStack = pushPullBalanced(I, UseMI);
+        pushPullBalanced(I, UseMI) &&
+        (Reg == MOS::A || Reg == MOS::P ||
+         ((Reg == MOS::X || Reg == MOS::Y) && STI.hasGPRStackRegs()));
+
+    // Otherwise save to an imaginary register that is provably free across
+    // the whole save/restore region.  RC16/RC17 (inside the reserved pair
+    // RS8) almost always qualify; the other candidates are only used when
+    // the region scan proves them dead.  In particular, a fixed slot must
+    // never be assumed: RC18 is half of the *allocatable* pair RS9, and
+    // blindly saving into it corrupts a live 16-bit value.
+    Register Save;
+    if (!UseHardStack) {
+      Save = findScavengerSaveSlot(Reg, I, UseMI);
+      if (!Save.isValid()) {
+        errs() << "Register: " << getName(Reg) << "\n";
+        report_fatal_error(
+            "No free imaginary register to save scavenged register.");
+      }
+    }
 
     if (UseHardStack)
       Builder.buildInstr(MOS::PH, {}, {Reg});
@@ -224,37 +234,138 @@ bool MOSRegisterInfo::saveScavengerRegister(MachineBasicBlock &MBB,
 bool MOSRegisterInfo::canSaveScavengerRegister(
     Register Reg, MachineBasicBlock::iterator I,
     MachineBasicBlock::iterator UseMI) const {
-  // Easy cases
-  switch (Reg) {
-  case MOS::X:
-    break;
-  case MOS::P:
-    return pushPullBalanced(I, UseMI);
-  default:
-    break;
-  }
-
   const MOSSubtarget &STI = I->getMF()->getSubtarget<MOSSubtarget>();
 
+  // This predicate must match saveScavengerRegister's choice exactly: if the
+  // save will actually use the hard stack, no further checks are needed.  A
+  // and P can always use the hard stack (PHA/PLA and PHP/PLP exist on every
+  // 6502); X and Y additionally require PHX/PLX/PHY/PLY (hasGPRStackRegs).
+  // On a plain 6502, X and Y fall back to an imaginary save register, which
+  // must be validated below.  A mismatch here silently corrupts whatever
+  // occupies the fallback register (historically RC18, which is half of the
+  // *allocatable* pair RS9).
   bool UseHardStack =
-      (Reg == MOS::A || Reg == MOS::X || STI.hasGPRStackRegs()) && pushPullBalanced(I, UseMI);
+      pushPullBalanced(I, UseMI) &&
+      (Reg == MOS::A || Reg == MOS::P ||
+       ((Reg == MOS::X || Reg == MOS::Y) && STI.hasGPRStackRegs()));
   if (UseHardStack)
     return true;
 
-  // Because the scavenger may run more than once, the reserved register may
-  // already be in use. In such cases, it's not safe to save it, and a
-  // different register must be used.
-  Register Save = Reg == MOS::A ? MOS::RC16 : Reg == MOS::X ? MOS::RC18 : MOS::RC17;
-  LivePhysRegs LPR(*STI.getRegisterInfo());
-  LPR.addLiveOuts(*I->getParent());
-  for (MachineBasicBlock::iterator J = std::prev(I->getParent()->end()); J != I;
-       --J) {
-    LPR.stepBackward(*J);
-    if (J == UseMI && LPR.contains(Save))
-      return false;
+  // P can only be saved via the hard stack.
+  if (Reg == MOS::P)
+    return false;
+
+  return findScavengerSaveSlot(Reg, I, UseMI).isValid();
+}
+
+Register MOSRegisterInfo::findScavengerSaveSlot(
+    Register Reg, MachineBasicBlock::iterator I,
+    MachineBasicBlock::iterator UseMI) const {
+  // Candidate save slots, best first.  The historic per-register slots come
+  // first for stability; RC16/RC17 are subregisters of RS8, which is reserved
+  // specifically for the scavenger, so they are nearly always free (they can
+  // still be occupied by the save of an overlapping scavenge, which the scan
+  // below detects).  The remaining imaginary registers are legitimate
+  // candidates whenever they are provably dead across the region;
+  // callee-saved ones are automatically excluded when unsafe because
+  // pristine registers are treated as live.
+  SmallVector<MCPhysReg, 18> Candidates;
+  switch (Reg) {
+  case MOS::A:
+    Candidates.push_back(MOS::RC16);
+    break;
+  case MOS::X:
+    Candidates.push_back(MOS::RC18);
+    break;
+  case MOS::Y:
+    Candidates.push_back(MOS::RC17);
+    break;
+  default:
+    return Register();
   }
-  LPR.stepBackward(*I);
-  return !LPR.contains(Save);
+  static const MCPhysReg Pool[] = {
+      MOS::RC16, MOS::RC17, MOS::RC18, MOS::RC19, MOS::RC2,  MOS::RC3,
+      MOS::RC4,  MOS::RC5,  MOS::RC6,  MOS::RC7,  MOS::RC8,  MOS::RC9,
+      MOS::RC10, MOS::RC11, MOS::RC12, MOS::RC13, MOS::RC14, MOS::RC15};
+  for (MCPhysReg P : Pool)
+    if (P != Candidates.front())
+      Candidates.push_back(P);
+
+  // The save/restore pair writes the slot just before I and reads it back
+  // just before UseMI.  A slot is only usable if it is not otherwise occupied
+  // anywhere in the [I, UseMI) region:
+  //  - it must not be live at any point in the region (the save would clobber
+  //    a value that is still needed — note liveness must be alias-aware, e.g.
+  //    RC18 live as half of the 16-bit pair RS9);
+  //  - no instruction within the region may write it (that would corrupt the
+  //    saved value before the restore reads it), which also covers the
+  //    save/restore pair of an overlapping scavenge.
+  // Two liveness trackers are used.  RC16/RC17 belong to the reserved pair
+  // RS8, which exists solely for the scavenger: their only legitimate
+  // occupancy is another scavenge's save/restore pair, which appears as
+  // explicit uses, so they are tracked without pristine registers (in an
+  // interrupt function every callee-saved register is pristine, which would
+  // otherwise exclude them spuriously).  The allocatable candidates carry
+  // real program values, so they use full liveness including pristines.
+  MachineBasicBlock &MBB = *I->getParent();
+  LivePhysRegs LPR(*this);
+  LPR.addLiveOuts(MBB);
+  LivePhysRegs ReservedLPR(*this);
+  ReservedLPR.addLiveOutsNoPristines(MBB);
+  auto IsReservedSlot = [](MCPhysReg R) {
+    return R == MOS::RC16 || R == MOS::RC17;
+  };
+  SmallVector<bool, 18> Excluded(Candidates.size(), false);
+  bool InRegion = UseMI == MBB.end();
+  for (MachineBasicBlock::iterator J = std::prev(MBB.end());; --J) {
+    if (J == UseMI)
+      InRegion = true;
+    if (InRegion) {
+      for (unsigned Idx = 0; Idx != Candidates.size(); ++Idx) {
+        if (Excluded[Idx])
+          continue;
+        // Instructions in [I, UseMI) execute between the save and the
+        // restore and must not clobber the slot.  (UseMI itself executes
+        // after the restore, which is inserted before it.)
+        if (J != UseMI && J->modifiesRegister(Candidates[Idx], this))
+          Excluded[Idx] = true;
+      }
+    }
+    LPR.stepBackward(*J);
+    ReservedLPR.stepBackward(*J);
+    if (InRegion) {
+      for (unsigned Idx = 0; Idx != Candidates.size(); ++Idx) {
+        if (Excluded[Idx])
+          continue;
+        // After stepping, the trackers hold liveness just before J.  The slot
+        // must be dead at every point in the region, including just before I
+        // (where the save is inserted) and just before UseMI (where the
+        // restore is inserted).
+        const LivePhysRegs &Tracker =
+            IsReservedSlot(Candidates[Idx]) ? ReservedLPR : LPR;
+        bool Live = Tracker.contains(Candidates[Idx]);
+        for (MCRegAliasIterator R(Candidates[Idx], this, /*IncludeSelf=*/false);
+             !Live && R.isValid(); ++R)
+          Live = Tracker.contains(*R);
+        if (Live)
+          Excluded[Idx] = true;
+      }
+    }
+    if (J == I)
+      break;
+  }
+  for (unsigned Idx = 0; Idx != Candidates.size(); ++Idx)
+    if (!Excluded[Idx])
+      return Candidates[Idx];
+  LLVM_DEBUG({
+    dbgs() << "findScavengerSaveSlot(" << getName(Reg)
+           << "): no free slot; region I = " << *I;
+    if (UseMI != MBB.end())
+      dbgs() << "  UseMI = " << *UseMI;
+    dbgs() << "\nBlock:\n";
+    MBB.print(dbgs());
+  });
+  return Register();
 }
 
 bool MOSRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator MI,

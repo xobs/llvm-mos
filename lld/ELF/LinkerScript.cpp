@@ -1298,9 +1298,17 @@ bool LinkerScript::assignOffsets(OutputSection *sec) {
           expandOutputSection(pad);
         }
         if (isec->getSize() > sec->bankSize)
-          warn("section '" + isec->name + "' (" + Twine(isec->getSize()) +
-               " bytes) exceeds bank size (" + Twine(sec->bankSize) +
-               " bytes) and will straddle bank boundaries");
+          // A section larger than the bank window cannot work: in the OVERLAY
+          // banking model there is no way to switch banks mid-section, so any
+          // access/execution past the bank boundary lands in whatever happens
+          // to be mapped there (typically unrelated RAM) and fails at runtime.
+          // This must be a hard error, not a warning, so a broken image is
+          // never produced silently.  The fix belongs in the source: split the
+          // oversized function so each piece fits in a bank.
+          error("section '" + isec->name + "' (" + Twine(isec->getSize()) +
+                " bytes) exceeds bank size (" + Twine(sec->bankSize) +
+                " bytes); it cannot span bank boundaries -- split it so each "
+                "piece fits within one bank");
       }
       isec->outSecOff = dot - sec->addr;
       dot += isec->getSize();

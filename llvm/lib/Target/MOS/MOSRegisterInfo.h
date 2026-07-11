@@ -69,6 +69,13 @@ public:
   canSaveScavengerRegister(Register Reg, MachineBasicBlock::iterator I,
                            MachineBasicBlock::iterator UseMI) const override;
 
+  /// Returns an imaginary register that can hold a scavenger save of \p Reg
+  /// across the [\p I, \p UseMI) region, or 0 if none is free.  The slot must
+  /// be dead throughout the region (alias-aware, e.g. RC18 live as half of
+  /// RS9) and must not be written by any instruction within it.
+  Register findScavengerSaveSlot(Register Reg, MachineBasicBlock::iterator I,
+                                 MachineBasicBlock::iterator UseMI) const;
+
   bool eliminateFrameIndex(MachineBasicBlock::iterator MI, int SPAdj,
                            unsigned FIOperandNum,
                            RegScavenger *RS = nullptr) const override;
