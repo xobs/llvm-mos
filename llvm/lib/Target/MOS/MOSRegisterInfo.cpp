@@ -71,6 +71,14 @@ MOSRegisterInfo::MOSRegisterInfo()
 
   // Reserve one temporary register for use by register scavenger.
   reserveAllSubregs(&Reserved, MOS::RS8);
+
+  // Reserve one pair as the scratch for soft-stack LDStk/STStk.  Spill code
+  // is emitted by the register allocator itself, so the scratch cannot be a
+  // virtual register (it would never be assigned and VirtRegRewriter would
+  // fail with "Remaining virtual register"); see loadStoreRegStackSlot.  It
+  // must also not overlap RS8: the scavenger's emergency saves (A/X/Y into
+  // RC16-RC18) can be live across a far LDStk/STStk expansion.
+  reserveAllSubregs(&Reserved, MOS::RS10);
 }
 
 const MCPhysReg *

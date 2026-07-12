@@ -10,15 +10,15 @@ define i8 @norecurse(i8 %a) optsize norecurse {
 ; CHECK-LABEL: norecurse:
 ; CHECK:       ; %bb.0:
 ; CHECK-NEXT:    sta __rc16
-; CHECK-NEXT:    lda __rc20
+; CHECK-NEXT:    lda __rc22
 ; CHECK-NEXT:    pha
 ; CHECK-NEXT:    lda __rc16
-; CHECK-NEXT:    sta __rc20
+; CHECK-NEXT:    sta __rc22
 ; CHECK-NEXT:    jsr foo
-; CHECK-NEXT:    lda __rc20
+; CHECK-NEXT:    lda __rc22
 ; CHECK-NEXT:    sta __rc16
 ; CHECK-NEXT:    pla
-; CHECK-NEXT:    sta __rc20
+; CHECK-NEXT:    sta __rc22
 ; CHECK-NEXT:    lda __rc16
 ; CHECK-NEXT:    rts
   call void @foo()
@@ -31,15 +31,15 @@ define i8 @mayrecurse(i8 %a) optsize {
 ; CHECK-LABEL: mayrecurse:
 ; CHECK:       ; %bb.0:
 ; CHECK-NEXT:    sta __rc16
-; CHECK-NEXT:    lda __rc20
+; CHECK-NEXT:    lda __rc22
 ; CHECK-NEXT:    pha
 ; CHECK-NEXT:    lda __rc16
-; CHECK-NEXT:    sta __rc20
+; CHECK-NEXT:    sta __rc22
 ; CHECK-NEXT:    jsr foo
-; CHECK-NEXT:    lda __rc20
+; CHECK-NEXT:    lda __rc22
 ; CHECK-NEXT:    sta __rc16
 ; CHECK-NEXT:    pla
-; CHECK-NEXT:    sta __rc20
+; CHECK-NEXT:    sta __rc22
 ; CHECK-NEXT:    lda __rc16
 ; CHECK-NEXT:    rts
   call void @foo()

@@ -22,40 +22,40 @@ entry:
 define void @cold_func() norecurse {
 ; CHECK-LABEL: cold_func:
 ; CHECK:       ; %bb.0: ; %entry
-; CHECK-NEXT:    lda __rc20
+; CHECK-NEXT:    lda __rc22
 ; CHECK-NEXT:    pha
-; CHECK-NEXT:    lda __rc21
+; CHECK-NEXT:    lda __rc23
 ; CHECK-NEXT:    pha
 ; CHECK-NEXT:    inc cold
 ; CHECK-NEXT:    ldx #48
 ; CHECK-NEXT:    ldy #57
-; CHECK-NEXT:    sty __rc20
-; CHECK-NEXT:    stx __rc21
+; CHECK-NEXT:    sty __rc22
+; CHECK-NEXT:    stx __rc23
 ; CHECK-NEXT:    jmp .LBB1_2
 ; CHECK-NEXT:  .LBB1_1: ; %for.body
 ; CHECK-NEXT:    ; in Loop: Header=BB1_2 Depth=1
-; CHECK-NEXT:    lda __rc21
+; CHECK-NEXT:    lda __rc23
 ; CHECK-NEXT:    beq .LBB1_4
 ; CHECK-NEXT:  .LBB1_2: ; %for.body
 ; CHECK-NEXT:    ; =>This Inner Loop Header: Depth=1
 ; CHECK-NEXT:    jsr hot_func
 ; CHECK-NEXT:    ldx #255
-; CHECK-NEXT:    dec __rc20
-; CHECK-NEXT:    cpx __rc20
+; CHECK-NEXT:    dec __rc22
+; CHECK-NEXT:    cpx __rc22
 ; CHECK-NEXT:    bne .LBB1_1
 ; CHECK-NEXT:  ; %bb.3: ; %for.body
 ; CHECK-NEXT:    ; in Loop: Header=BB1_2 Depth=1
-; CHECK-NEXT:    dec __rc21
+; CHECK-NEXT:    dec __rc23
 ; CHECK-NEXT:    jmp .LBB1_1
 ; CHECK-NEXT:  .LBB1_4: ; %for.body
 ; CHECK-NEXT:    ; in Loop: Header=BB1_2 Depth=1
-; CHECK-NEXT:    lda __rc20
+; CHECK-NEXT:    lda __rc22
 ; CHECK-NEXT:    bne .LBB1_2
 ; CHECK-NEXT:  ; %bb.5: ; %for.cond.cleanup
 ; CHECK-NEXT:    pla
-; CHECK-NEXT:    sta __rc21
+; CHECK-NEXT:    sta __rc23
 ; CHECK-NEXT:    pla
-; CHECK-NEXT:    sta __rc20
+; CHECK-NEXT:    sta __rc22
 ; CHECK-NEXT:    rts
 entry:
   %0 = load i8, ptr @cold, align 1

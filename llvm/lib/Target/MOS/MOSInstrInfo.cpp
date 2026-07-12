@@ -919,13 +919,23 @@ void MOSInstrInfo::loadStoreRegStackSlot(
   // be either 8 or 16 bits. Emit a 16-bit pseudo to be lowered during frame
   // index elimination.
   if (!TFL.usesStaticStack(MF)) {
-    Register Ptr = MRI.createVirtualRegister(&MOS::Imag16RegClass);
+    // The scratch must be a physical register: this function runs during
+    // register allocation (spill insertion), and a virtual register created
+    // here would never be enqueued for assignment, making VirtRegRewriter
+    // fail with "Remaining virtual register" (llvm-mos#539) -- or worse,
+    // miscompile.  RS10 is reserved for exactly this purpose (see the
+    // MOSRegisterInfo constructor).  It is only meaningfully written by far
+    // (offset >= 256) accesses, and each expandLDSTStk expansion uses it
+    // atomically, so a single dedicated register suffices.  Unlike RS8 (the
+    // reverted llvm-mos#540), it cannot collide with the scavenger's
+    // emergency A/X/Y saves in RC16-RC18.
+    Register Ptr = MOS::RS10;
     auto Instr = Builder.buildInstr(IsLoad ? MOS::LDStk : MOS::STStk);
     if (!IsLoad)
-      Instr.addDef(Ptr, RegState::EarlyClobber);
+      Instr.addDef(Ptr, RegState::EarlyClobber | RegState::Dead);
     Instr.addReg(Reg, getDefRegState(IsLoad) | getKillRegState(IsKill));
     if (IsLoad)
-      Instr.addDef(Ptr, RegState::EarlyClobber);
+      Instr.addDef(Ptr, RegState::EarlyClobber | RegState::Dead);
     Instr.addFrameIndex(FrameIndex).addImm(0).addMemOperand(MMO);
   } else {
     if ((Reg.isPhysical() && MOS::Imag16RegClass.contains(Reg)) ||
